@@ -423,6 +423,193 @@ def test_capture_camera_still_rejects_historical_experiment(client, monkeypatch:
     assert response.get_json()["error"] == "Camera snapshot experiment does not match this worker."
 
 
+def test_capture_camera_still_is_refused_while_live_video_runs(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pioreactor.web.unit_api as mod
+
+    monkeypatch.setattr(mod.whoami, "get_assigned_experiment_name", lambda unit: "experiment-a")
+    monkeypatch.setattr(mod, "camera_live_stream_is_active", lambda: True)
+    monkeypatch.setattr(
+        mod.tasks,
+        "capture_camera_still_task",
+        lambda unit, experiment: pytest.fail("A snapshot must not wait behind live video."),
+    )
+
+    response = client.post("/unit_api/camera/experiments/experiment-a/stills")
+
+    assert response.status_code == 409
+    assert response.get_json()["error"] == "Camera is showing live video."
+
+
+def configure_live_camera(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    leader: bool = True,
+    command: str | None = "/usr/bin/rpicam-vid",
+    detection_status: str = "detected",
+    viewer_ids: tuple[str | None, ...] = ("viewer-a", "viewer-b"),
+) -> list[str]:
+    import pioreactor.web.unit_api as mod
+
+    started: list[str] = []
+    monkeypatch.setattr(mod.whoami, "am_I_leader", lambda: leader)
+    monkeypatch.setattr(mod, "get_camera_capture_backend", lambda: "rpicam")
+    monkeypatch.setattr(mod, "find_camera_live_stream_command", lambda backend: command)
+    monkeypatch.setattr(
+        mod.tasks,
+        "get_camera_live_stream_detection_status_task",
+        lambda: FakeTaskResult(detection_status),
+    )
+    monkeypatch.setattr(mod.tasks, "camera_live_stream_task", lambda: started.append("started"))
+    monkeypatch.setattr(mod, "camera_live_stream_is_active", lambda: False)
+    remaining_viewer_ids = iter(viewer_ids)
+    monkeypatch.setattr(mod, "register_camera_live_viewer", lambda max_viewers: next(remaining_viewer_ids))
+    monkeypatch.setattr(
+        mod,
+        "iter_camera_live_stream",
+        lambda viewer_id, on_stalled: iter([b"--frame\r\nContent-Type: image/jpeg\r\n\r\nframe\r\n"]),
+    )
+    return started
+
+
+def test_camera_live_stream_starts_the_camera_and_streams_mjpeg(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = configure_live_camera(monkeypatch)
+
+    response = client.get("/unit_api/camera/live.mjpg", headers={"Sec-Fetch-Site": "same-origin"})
+
+    assert response.status_code == 200
+    assert response.mimetype == "multipart/x-mixed-replace"
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.data == b"--frame\r\nContent-Type: image/jpeg\r\n\r\nframe\r\n"
+    assert started == ["started"]
+
+
+@pytest.mark.parametrize(
+    ("camera_setup", "status_code", "error"),
+    [
+        ({"leader": False}, 409, "Live camera video is only available on the leader."),
+        ({"command": None}, 404, "No live camera video command is installed."),
+        ({"detection_status": "configured_camera_not_detected"}, 404, "No camera detected."),
+        ({"detection_status": "unknown"}, 503, "Unable to detect the camera."),
+        ({"viewer_ids": (None,)}, 503, "Too many live camera video viewers."),
+    ],
+)
+def test_camera_live_stream_refuses_cleanly(
+    client,
+    monkeypatch: pytest.MonkeyPatch,
+    camera_setup: dict[str, object],
+    status_code: int,
+    error: str,
+) -> None:
+    started = configure_live_camera(monkeypatch, **camera_setup)  # type: ignore[arg-type]
+
+    response = client.get("/unit_api/camera/live.mjpg")
+
+    assert response.status_code == status_code
+    assert response.get_json()["error"] == error
+    assert started == []
+
+
+def test_camera_live_stream_refuses_requests_from_another_site(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = configure_live_camera(monkeypatch)
+
+    response = client.get("/unit_api/camera/live.mjpg", headers={"Sec-Fetch-Site": "cross-site"})
+
+    assert response.status_code == 403
+    assert response.get_json()["error"] == "Live camera video cannot be requested from another site."
+    assert started == []
+
+
+def test_camera_live_stream_reports_invalid_configuration(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pioreactor.web.unit_api as mod
+
+    started = configure_live_camera(monkeypatch)
+
+    def invalid_max_fps() -> float:
+        raise ValueError("camera.live_max_fps must be at least 1 and at most 30")
+
+    monkeypatch.setattr(mod, "get_camera_live_max_fps", invalid_max_fps)
+
+    response = client.get("/unit_api/camera/live.mjpg")
+
+    assert response.status_code == 409
+    payload = response.get_json()
+    assert payload["error"] == "Live camera video is misconfigured."
+    assert payload["cause"] == "camera.live_max_fps must be at least 1 and at most 30"
+    assert started == []
+
+
+def test_camera_live_stream_reports_a_camera_detection_timeout(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pioreactor.web.unit_api as mod
+
+    class TimedOutTaskResult:
+        def get(self, blocking: bool = True, timeout: float | None = None) -> str:
+            raise mod.HueyException("timed out")
+
+    started = configure_live_camera(monkeypatch)
+    monkeypatch.setattr(
+        mod.tasks, "get_camera_live_stream_detection_status_task", lambda: TimedOutTaskResult()
+    )
+
+    response = client.get("/unit_api/camera/live.mjpg")
+
+    assert response.status_code == 500
+    assert response.get_json()["error"] == "Timed out detecting the camera."
+    assert started == []
+
+
+def test_two_live_viewers_arriving_together_both_get_video(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Neither sees live video running yet, so both ask for it; the second task returns at once
+    # (see test_a_second_live_video_task_returns_without_starting_another_camera).
+    started = configure_live_camera(monkeypatch)
+
+    responses = [client.get("/unit_api/camera/live.mjpg") for _ in range(2)]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert started == ["started", "started"]
+
+
+def test_camera_live_status_reports_why_live_video_ended(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    import pioreactor.web.unit_api as mod
+
+    live_status = {
+        "running": False,
+        "seconds_since_last_frame": None,
+        "seconds_since_ended": 1.5,
+        "ended_reason": "max_duration",
+    }
+    monkeypatch.setattr(mod, "get_camera_live_stream_status", lambda: live_status)
+
+    response = client.get("/unit_api/camera/live")
+
+    assert response.status_code == 200
+    assert response.get_json() == live_status
+
+
+def test_deleting_camera_stills_does_not_wait_for_live_video(
+    client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pioreactor.camera as camera
+    import pioreactor.web.unit_api as mod
+
+    monkeypatch.setattr(camera, "camera_stills_root_path", lambda dot_pioreactor=None: tmp_path)
+    monkeypatch.setattr(mod.tasks, "enqueue_latest_camera_still_publication", lambda *_args: None)
+
+    with camera.camera_live_lock() as live_video_running:
+        assert live_video_running is True
+        response = client.delete("/unit_api/camera/experiments/experiment-a/stills")
+
+    assert response.status_code == 200
+    assert response.get_json()["deleted_image_ids"] == []
+
+
 def test_camera_focus_preview_is_served_outside_experiment_still_storage(
     client,
     tmp_path: Path,

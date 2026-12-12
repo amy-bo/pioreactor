@@ -239,4 +239,166 @@ describe("CameraPanel", () => {
     );
 
   });
+
+  test("offers live video only when the unit can serve it", () => {
+    render(
+      <MemoryRouter>
+        <CameraPanel
+          unit="worker-1"
+          experiment="experiment-a"
+          status={{ detection_status: "detected", latest_still: null, live_available: false }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole("button", { name: "Show live video" })).not.toBeInTheDocument();
+  });
+
+  test("shows and stops live video from the leader camera", () => {
+    render(
+      <MemoryRouter>
+        <CameraPanel
+          unit="leader"
+          experiment="experiment-a"
+          status={{ detection_status: "detected", latest_still: null, live_available: true }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Show live video" }));
+
+    const liveVideo = screen.getByAltText("Live camera video for leader");
+    expect(liveVideo.getAttribute("src")).toMatch(/^\/unit_api\/camera\/live\.mjpg\?t=\d+$/);
+    expect(screen.getByText("Live")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop live video" }));
+
+    expect(screen.queryByAltText("Live camera video for leader")).not.toBeInTheDocument();
+    expect(screen.getByText("No camera snapshot")).toBeInTheDocument();
+  });
+
+  test("stops live video and explains when the stream fails", () => {
+    render(
+      <MemoryRouter>
+        <CameraPanel
+          unit="leader"
+          experiment="experiment-a"
+          status={{ detection_status: "detected", latest_still: null, live_available: true }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Show live video" }));
+    fireEvent.error(screen.getByAltText("Live camera video for leader"));
+
+    expect(screen.queryByAltText("Live camera video for leader")).not.toBeInTheDocument();
+    expect(screen.getByText(/Live video could not be started/)).toBeInTheDocument();
+  });
+
+  test("explains why the camera refused to start live video", async () => {
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            running: false,
+            seconds_since_last_frame: null,
+            seconds_since_ended: 0,
+            ended_reason: "The camera at /dev/video0 does not offer MJPEG video.",
+          }),
+      }),
+    );
+    render(
+      <MemoryRouter>
+        <CameraPanel
+          unit="leader"
+          experiment="experiment-a"
+          status={{ detection_status: "detected", latest_still: null, live_available: true }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Show live video" }));
+    fireEvent.error(screen.getByAltText("Live camera video for leader"));
+
+    expect(
+      await screen.findByText("Live video stopped: The camera at /dev/video0 does not offer MJPEG video."),
+    ).toBeInTheDocument();
+  });
+
+  test.each([
+    [
+      "reaches its time limit",
+      { seconds_since_last_frame: null, seconds_since_ended: 0.5, ended_reason: "max_duration" },
+      2000,
+      /Live video reached its time limit and stopped/,
+    ],
+    [
+      "fails",
+      { seconds_since_last_frame: null, seconds_since_ended: 0.5, ended_reason: "no cameras available" },
+      2000,
+      "Live video stopped: no cameras available",
+    ],
+    [
+      "stops sending frames",
+      { seconds_since_last_frame: 60, seconds_since_ended: 3600, ended_reason: "max_duration" },
+      16000,
+      /Live video stopped sending frames/,
+    ],
+  ])("returns to snapshots when live video %s", async (_name, liveStatus, afterMs, message) => {
+    jest.useFakeTimers();
+    global.fetch = jest.fn(() =>
+      Promise.resolve({ ok: true, json: () => Promise.resolve({ running: true, ...liveStatus }) }),
+    );
+    render(
+      <MemoryRouter>
+        <CameraPanel
+          unit="leader"
+          experiment="experiment-a"
+          status={{ detection_status: "detected", latest_still: null, live_available: true }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Show live video" }));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(afterMs);
+    });
+
+    expect(global.fetch).toHaveBeenCalledWith("/unit_api/camera/live", { cache: "no-store" });
+    expect(screen.queryByAltText("Live camera video for leader")).not.toBeInTheDocument();
+    expect(screen.getByText(message)).toBeInTheDocument();
+  });
+
+  test("keeps showing live video while frames keep arriving", async () => {
+    jest.useFakeTimers();
+    global.fetch = jest.fn(() =>
+      Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            running: true,
+            seconds_since_last_frame: 0.2,
+            seconds_since_ended: null,
+            ended_reason: null,
+          }),
+      }),
+    );
+    render(
+      <MemoryRouter>
+        <CameraPanel
+          unit="leader"
+          experiment="experiment-a"
+          status={{ detection_status: "detected", latest_still: null, live_available: true }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Show live video" }));
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(60000);
+    });
+
+    expect(screen.getByAltText("Live camera video for leader")).toBeInTheDocument();
+  });
 });

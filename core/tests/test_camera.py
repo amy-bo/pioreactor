@@ -1730,3 +1730,553 @@ def test_rpicam_focus_preview_returns_focus_score_from_capture_metadata(
 
     assert preview_path.read_bytes() == b"camera focus preview"
     assert focus_score == 1750
+
+
+def jpeg_frame(payload: bytes) -> bytes:
+    return b"\xff\xd8" + payload + b"\xff\xd9"
+
+
+def test_pop_complete_jpeg_frames_keeps_partial_frames_across_reads() -> None:
+    from pioreactor.camera import pop_complete_jpeg_frames
+
+    stream = b"noise" + jpeg_frame(b"one") + jpeg_frame(b"two")
+    buffer = bytearray(stream[:-3])
+
+    assert pop_complete_jpeg_frames(buffer) == [jpeg_frame(b"one")]
+
+    buffer.extend(stream[-3:])
+    assert pop_complete_jpeg_frames(buffer) == [jpeg_frame(b"two")]
+    assert buffer == bytearray()
+
+
+def test_pop_complete_jpeg_frames_keeps_a_start_marker_split_across_reads() -> None:
+    from pioreactor.camera import pop_complete_jpeg_frames
+
+    buffer = bytearray(b"noise\xff")
+    assert pop_complete_jpeg_frames(buffer) == []
+    assert buffer == bytearray(b"\xff")
+
+    buffer.extend(b"\xd8frame\xff\xd9")
+    assert pop_complete_jpeg_frames(buffer) == [jpeg_frame(b"frame")]
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_start"),
+    [
+        ("rpicam", ["/usr/bin/rpicam-vid", "--camera", "2", "--nopreview"]),
+        ("v4l2", ["/usr/bin/v4l2-ctl", "--device", "/dev/video3"]),
+    ],
+)
+def test_camera_live_stream_arguments_apply_configured_caps(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: Literal["rpicam", "v4l2"],
+    expected_start: list[str],
+) -> None:
+    from pioreactor.camera import find_camera_live_stream_command
+    from pioreactor.camera import get_camera_live_stream_arguments
+
+    configure_camera_backend(
+        monkeypatch,
+        capture_backend=backend,
+        camera_index="2",
+        device_path="/dev/video3",
+        live_max_fps="2.5",
+        live_width="320",
+        live_height="240",
+    )
+    monkeypatch.setattr("pioreactor.camera.shutil.which", lambda command: f"/usr/bin/{command}")
+
+    command = find_camera_live_stream_command(backend)
+    assert command is not None
+    arguments = get_camera_live_stream_arguments(command, backend)
+
+    assert arguments[: len(expected_start)] == expected_start
+    if backend == "rpicam":
+        assert arguments[arguments.index("--codec") + 1] == "mjpeg"
+        assert arguments[arguments.index("--framerate") + 1] == "2.5"
+        assert arguments[arguments.index("--width") + 1] == "320"
+        assert arguments[arguments.index("--height") + 1] == "240"
+        assert arguments[arguments.index("--verbose") + 1] == "0"
+        assert arguments[-2:] == ["--output", "-"]
+    else:
+        assert "--set-fmt-video=width=320,height=240,pixelformat=MJPG" in arguments
+        assert "--set-parm=2.5" in arguments
+        assert "--silent" in arguments
+        assert arguments[-1] == "--stream-to=-"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"live_max_fps": "0"},
+        {"live_max_fps": "0.5"},
+        {"live_max_fps": "60"},
+        {"live_width": "4056", "live_height": "3040"},
+    ],
+)
+def test_camera_live_stream_rejects_uncapped_settings(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, str]
+) -> None:
+    from pioreactor.camera import get_camera_live_stream_arguments
+
+    configure_camera_backend(monkeypatch, capture_backend="rpicam", **options)
+
+    with pytest.raises(ValueError):
+        get_camera_live_stream_arguments("/usr/bin/rpicam-vid", "rpicam")
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"live_max_minutes": "0"}, {"live_max_minutes": "100000"}, {"live_max_viewers": "0"}],
+)
+def test_camera_live_stream_rejects_unbounded_duration_and_viewers(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, str]
+) -> None:
+    from pioreactor import camera
+
+    configure_camera_backend(monkeypatch, **options)
+
+    with pytest.raises(ValueError):
+        camera.get_camera_live_max_seconds()
+        camera.get_camera_live_max_viewers()
+
+
+def test_camera_live_stream_is_only_available_on_a_leader_with_a_stream_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pioreactor.camera import camera_live_stream_is_available
+
+    configure_camera_backend(monkeypatch, capture_backend="v4l2")
+    monkeypatch.setattr("pioreactor.camera.shutil.which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr("pioreactor.camera.whoami.am_I_leader", lambda: True)
+    assert camera_live_stream_is_available() is True
+
+    monkeypatch.setattr("pioreactor.camera.whoami.am_I_leader", lambda: False)
+    assert camera_live_stream_is_available() is False
+
+    monkeypatch.setattr("pioreactor.camera.whoami.am_I_leader", lambda: True)
+    monkeypatch.setattr("pioreactor.camera.shutil.which", lambda command: None)
+    assert camera_live_stream_is_available() is False
+
+
+def test_camera_status_offers_live_video_only_for_a_detected_camera(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detection_status = "unknown"
+    monkeypatch.setattr("pioreactor.camera.shutil.which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr("pioreactor.camera.dev_camera_stills_are_available", lambda _path: False)
+    monkeypatch.setattr("pioreactor.camera.whoami.am_I_leader", lambda: True)
+    monkeypatch.setattr(
+        "pioreactor.camera.get_rpicam_camera_detection_status",
+        lambda _capture_command, _camera_index: detection_status,
+    )
+
+    assert get_camera_status("unit-a")["live_available"] is False
+
+    detection_status = "detected"
+    assert get_camera_status("unit-a")["live_available"] is True
+
+
+def test_camera_live_viewer_heartbeats_expire_and_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+
+    monkeypatch.setattr(camera, "CAMERA_WARMER_RUNTIME_DIR", tmp_path)
+    assert camera.camera_live_viewer_is_present() is False
+
+    camera.touch_camera_live_viewer_heartbeat("a")
+    camera.touch_camera_live_viewer_heartbeat("b")
+    last_seen = camera.camera_live_viewer_heartbeat_path("b").stat().st_mtime
+
+    assert camera.count_camera_live_viewers(now=last_seen + 1.0) == 2
+    assert camera.camera_live_viewer_is_present(now=last_seen + 1.0)
+
+    # A viewer that stopped renewing its heartbeat no longer keeps the camera on.
+    assert not camera.camera_live_viewer_is_present(
+        now=last_seen + camera.CAMERA_LIVE_STREAM_IDLE_SECONDS + 1.0
+    )
+    assert not camera.camera_live_viewer_heartbeat_path("a").exists()
+
+
+def test_register_camera_live_viewer_caps_concurrent_viewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+
+    monkeypatch.setattr(camera, "CAMERA_WARMER_RUNTIME_DIR", tmp_path)
+
+    first_viewer = camera.register_camera_live_viewer(2)
+    assert first_viewer is not None
+    assert camera.register_camera_live_viewer(2) is not None
+    assert camera.register_camera_live_viewer(2) is None
+    assert camera.count_camera_live_viewers() == 2
+
+    camera.remove_camera_live_viewer_heartbeat(first_viewer)
+    assert camera.register_camera_live_viewer(2) is not None
+
+
+class FakeLiveCameraProcess:
+    def __init__(self, stream: bytes, stderr: bytes, exit_code: int | None = None) -> None:
+        import os
+
+        self.pid = 4321
+        stdout_fd, stdout_write_fd = os.pipe()
+        stderr_fd, stderr_write_fd = os.pipe()
+        os.write(stdout_write_fd, stream)
+        os.write(stderr_write_fd, stderr)
+        self.stdout = open(stdout_fd, "rb", buffering=0)
+        self.stderr = open(stderr_fd, "rb", buffering=0)
+        # A running camera keeps its output open; one that has exited has closed it.
+        self.output = [open(stdout_write_fd, "wb", buffering=0), open(stderr_write_fd, "wb", buffering=0)]
+        self.returncode: int | None = None
+        self.exit_code = exit_code
+        self.terminated = False
+        if exit_code is not None:
+            self.close_output()
+
+    def close_output(self) -> None:
+        for output in self.output:
+            output.close()
+
+    def poll(self) -> int | None:
+        if self.exit_code is not None:
+            self.returncode = self.exit_code
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = -signal.SIGTERM
+        self.close_output()
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        return self.returncode
+
+
+def prepare_live_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stream: bytes,
+    *,
+    exit_code: int | None = None,
+    stderr: bytes = b"",
+    viewer_checks: int = 3,
+    **options: str,
+) -> list[FakeLiveCameraProcess]:
+    from pioreactor import camera
+
+    configure_camera_backend(monkeypatch, **{"capture_backend": "rpicam", "live_max_fps": "30", **options})
+    monkeypatch.setattr(camera, "CAMERA_WARMER_RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(camera, "CAMERA_LIVE_STREAM_READ_SECONDS", 0.01)
+    monkeypatch.setattr(camera.shutil, "which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(camera.whoami, "am_I_leader", lambda: True)
+    remaining_viewer_checks = iter([True] * viewer_checks)
+    monkeypatch.setattr(camera, "camera_live_viewer_is_present", lambda: next(remaining_viewer_checks, False))
+    processes: list[FakeLiveCameraProcess] = []
+
+    def popen(arguments: list[str], **kwargs: object) -> FakeLiveCameraProcess:
+        process = FakeLiveCameraProcess(stream, stderr, exit_code)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(camera.subprocess, "Popen", popen)
+    return processes
+
+
+def test_run_camera_live_stream_publishes_newest_frame_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import camera_live_runtime_paths
+    from pioreactor.camera import run_camera_live_stream
+
+    processes = prepare_live_stream(monkeypatch, tmp_path, jpeg_frame(b"a") + jpeg_frame(b"b"))
+    frame_path, pid_path, ended_path = camera_live_runtime_paths()
+    # A frame left behind by a killed live video task must not be shown as live.
+    frame_path.write_bytes(jpeg_frame(b"stale"))
+    written_frames: list[bytes] = []
+    write_frame = camera.write_camera_live_frame
+
+    def record_frame(frame: bytes) -> None:
+        written_frames.append(frame)
+        write_frame(frame)
+        assert pid_path.read_text(encoding="utf-8") == "4321"
+
+    monkeypatch.setattr(camera, "write_camera_live_frame", record_frame)
+
+    assert run_camera_live_stream(dot_pioreactor=tmp_path) == "no_viewers"
+
+    # Frames that arrive together are capped to the newest one.
+    assert written_frames == [jpeg_frame(b"b")]
+    assert not frame_path.exists()
+    assert not pid_path.exists()
+    assert not ended_path.exists()
+    assert processes[0].terminated is True
+
+
+def test_run_camera_live_stream_reports_camera_process_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor.camera import camera_live_runtime_paths
+    from pioreactor.camera import run_camera_live_stream
+
+    prepare_live_stream(
+        monkeypatch, tmp_path, b"", exit_code=255, stderr=b"x" * 10_000 + b"no cameras available"
+    )
+
+    with pytest.raises(CameraCaptureError, match="no cameras available") as error:
+        run_camera_live_stream(dot_pioreactor=tmp_path)
+
+    # Only the end of a noisy camera process's output is kept.
+    assert len(str(error.value)) <= 4 * 1024
+    # Viewers are told why, so they stop instead of restarting the camera.
+    assert camera_live_runtime_paths()[2].read_text(encoding="utf-8") == str(error.value)
+
+
+def test_run_camera_live_stream_rejects_output_that_is_not_jpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import run_camera_live_stream
+
+    prepare_live_stream(monkeypatch, tmp_path, b"\xff\xd8" + b"raw video" * 10, viewer_checks=10)
+    monkeypatch.setattr(camera, "CAMERA_LIVE_STREAM_MAX_FRAME_BYTES", 16)
+
+    with pytest.raises(CameraCaptureError, match="not sending JPEG frames"):
+        run_camera_live_stream(dot_pioreactor=tmp_path)
+
+
+def test_run_camera_live_stream_stops_at_the_maximum_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import run_camera_live_stream
+
+    processes = prepare_live_stream(monkeypatch, tmp_path, jpeg_frame(b"a"), viewer_checks=1_000)
+    monkeypatch.setattr(camera, "get_camera_live_max_seconds", lambda: 0.0)
+    viewer_started_at = camera.time()
+
+    assert run_camera_live_stream(dot_pioreactor=tmp_path) == "max_duration"
+
+    assert processes[0].terminated is True
+    assert camera.camera_live_runtime_paths()[2].read_text(encoding="utf-8") == "max_duration"
+    assert camera.camera_live_stream_ended_since(viewer_started_at - 1.0) is True
+    assert camera.camera_live_stream_ended_since(camera.time() + 60.0) is False
+    assert camera.get_camera_live_stream_status(tmp_path)["ended_reason"] == "max_duration"
+
+
+def test_stills_fail_fast_and_cleanup_proceeds_while_live_video_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import CameraLiveVideoRunningError
+    from pioreactor.camera import run_camera_live_stream
+
+    prepare_live_stream(monkeypatch, tmp_path, jpeg_frame(b"a"))
+    monkeypatch.setattr(
+        camera.subprocess,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("Stills must not use the camera during live video."),
+    )
+    checked: list[str] = []
+
+    def use_camera_during_live_video(_frame: bytes) -> None:
+        assert camera.camera_live_stream_is_active(tmp_path) is True
+        with pytest.raises(CameraLiveVideoRunningError, match="Live video is running"):
+            capture_camera_still(
+                "unit-a", experiment="experiment-a", capture_reason="manual", dot_pioreactor=tmp_path
+            )
+        with pytest.raises(CameraLiveVideoRunningError):
+            capture_camera_focus_preview("unit-a", "session-a", dot_pioreactor=tmp_path)
+        # Deleting an experiment's stills takes the stills lock, which live video does not hold.
+        assert camera.delete_camera_stills_for_experiment("unit-a", "experiment-a", tmp_path) == []
+        checked.append("checked")
+
+    monkeypatch.setattr(camera, "write_camera_live_frame", use_camera_during_live_video)
+
+    run_camera_live_stream(dot_pioreactor=tmp_path)
+
+    assert checked == ["checked"]
+    assert camera.camera_live_stream_is_active(tmp_path) is False
+
+
+def test_run_camera_live_stream_waits_for_a_capture_that_is_underway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import run_camera_live_stream
+
+    prepare_live_stream(monkeypatch, tmp_path, jpeg_frame(b"a"))
+    events: list[str] = []
+    real_popen = camera.subprocess.Popen
+
+    class RecordingLock:
+        def __init__(self, dot_pioreactor: Path | None = None) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            # The live lock is taken first, so a capture that starts now sees live video and gives way.
+            assert camera.camera_live_stream_is_active(tmp_path) is True
+            events.append("stills lock taken")
+
+        def __exit__(self, *args: object) -> None:
+            events.append("stills lock released")
+
+    def popen(arguments: list[str], **kwargs: object) -> FakeLiveCameraProcess:
+        events.append("camera started")
+        return real_popen(arguments, **kwargs)
+
+    monkeypatch.setattr(camera, "camera_capture_lock", RecordingLock)
+    monkeypatch.setattr(camera.subprocess, "Popen", popen)
+
+    run_camera_live_stream(dot_pioreactor=tmp_path)
+
+    assert events == ["stills lock taken", "stills lock released", "camera started"]
+
+
+def test_a_second_live_video_task_returns_without_starting_another_camera(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import run_camera_live_stream
+
+    processes = prepare_live_stream(monkeypatch, tmp_path, jpeg_frame(b"a"))
+    monkeypatch.setattr(camera, "sleep", lambda _seconds: None)
+    second_task_results: list[str] = []
+
+    def start_second_task(_frame: bytes) -> None:
+        second_task_results.append(run_camera_live_stream(dot_pioreactor=tmp_path))
+
+    monkeypatch.setattr(camera, "write_camera_live_frame", start_second_task)
+
+    assert run_camera_live_stream(dot_pioreactor=tmp_path) == "no_viewers"
+    assert second_task_results == ["already_running"]
+    assert len(processes) == 1
+
+
+def test_run_camera_live_stream_refuses_on_a_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import CameraUnavailableError
+    from pioreactor.camera import run_camera_live_stream
+
+    prepare_live_stream(monkeypatch, tmp_path, jpeg_frame(b"a"))
+    monkeypatch.setattr(camera.whoami, "am_I_leader", lambda: False)
+
+    with pytest.raises(CameraUnavailableError):
+        run_camera_live_stream(dot_pioreactor=tmp_path)
+
+
+def test_v4l2_live_video_explains_a_webcam_without_mjpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import run_camera_live_stream
+
+    processes = prepare_live_stream(
+        monkeypatch, tmp_path, jpeg_frame(b"a"), capture_backend="v4l2", device_path="/dev/video3"
+    )
+    pixel_format = "YUYV"
+
+    def get_format(arguments: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert arguments[-1] == "--get-fmt-video"
+        output = f"Format Video Capture:\n\tPixel Format      : '{pixel_format}' (YUYV 4:2:2)\n"
+        return subprocess.CompletedProcess(arguments, 0, output.encode(), b"")
+
+    monkeypatch.setattr(camera.subprocess, "run", get_format)
+
+    with pytest.raises(CameraCaptureError, match="does not offer MJPEG video"):
+        run_camera_live_stream(dot_pioreactor=tmp_path)
+    assert processes == []
+
+    pixel_format = "MJPG"
+    assert run_camera_live_stream(dot_pioreactor=tmp_path) == "no_viewers"
+    assert len(processes) == 1
+
+
+def test_camera_warmer_does_not_start_while_live_video_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pioreactor import camera
+
+    configure_camera_backend(monkeypatch, capture_backend="rpicam", keep_camera_active="1")
+    monkeypatch.setattr(camera.shutil, "which", lambda command: f"/usr/bin/{command}")
+    monkeypatch.setattr(camera, "camera_capture_lock", lambda: nullcontext())
+    monkeypatch.setattr(camera, "camera_live_stream_is_active", lambda: True)
+    monkeypatch.setattr(
+        camera.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: pytest.fail("The warmer must not compete with live video."),
+    )
+
+    assert camera.start_camera_warmer() is False
+
+
+def test_iter_camera_live_stream_sends_new_frames_and_ends_when_frames_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import camera_live_runtime_paths
+    from pioreactor.camera import iter_camera_live_stream
+
+    configure_camera_backend(monkeypatch, live_max_fps="30")
+    monkeypatch.setattr(camera, "CAMERA_WARMER_RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(camera, "sleep", lambda _seconds: None)
+    frame_path, _, _ = camera_live_runtime_paths()
+    frame_path.write_bytes(jpeg_frame(b"a"))
+    stream = iter_camera_live_stream("viewer-a", stalled_timeout=0.0, dot_pioreactor=tmp_path)
+
+    assert next(stream) == (
+        b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 5\r\n\r\n" + jpeg_frame(b"a") + b"\r\n"
+    )
+    assert camera.count_camera_live_viewers() == 1
+
+    assert list(stream) == []
+    # A viewer that leaves stops counting at once, without waiting for its heartbeat to expire.
+    assert camera.count_camera_live_viewers() == 0
+
+
+def test_iter_camera_live_stream_ends_when_live_video_reports_why_it_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import iter_camera_live_stream
+
+    configure_camera_backend(monkeypatch, live_max_fps="30")
+    monkeypatch.setattr(camera, "CAMERA_WARMER_RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(camera, "sleep", lambda _seconds: None)
+    camera.write_camera_live_frame(jpeg_frame(b"a"))
+    stream = iter_camera_live_stream(
+        "viewer-a",
+        on_stalled=lambda: pytest.fail("A stream that ended at its limit must not be restarted."),
+        stalled_timeout=60.0,
+        dot_pioreactor=tmp_path,
+    )
+    assert next(stream).endswith(jpeg_frame(b"a") + b"\r\n")
+
+    monkeypatch.setattr(camera, "camera_live_stream_ended_since", lambda _started_at: True)
+
+    assert list(stream) == []
+
+
+def test_iter_camera_live_stream_restarts_a_stopped_camera(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pioreactor import camera
+    from pioreactor.camera import iter_camera_live_stream
+
+    configure_camera_backend(monkeypatch, live_max_fps="30")
+    monkeypatch.setattr(camera, "CAMERA_WARMER_RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(camera, "CAMERA_LIVE_STREAM_IDLE_SECONDS", 0.0)
+    monkeypatch.setattr(camera, "sleep", lambda _seconds: None)
+    restarts: list[bool] = []
+
+    def restart() -> None:
+        restarts.append(True)
+        if len(restarts) == 2:
+            camera.write_camera_live_frame(jpeg_frame(b"a"))
+
+    stream = iter_camera_live_stream(
+        "viewer-a", on_stalled=restart, stalled_timeout=60.0, dot_pioreactor=tmp_path
+    )
+    assert next(stream).endswith(jpeg_frame(b"a") + b"\r\n")
+    stream.close()
+
+    assert len(restarts) == 2

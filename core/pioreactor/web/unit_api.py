@@ -41,6 +41,8 @@ from pioreactor.calibrations import CALIBRATION_PATH
 from pioreactor.calibrations.registry import get_calibration_protocols as get_calibration_protocols_registry
 from pioreactor.camera import camera_auto_capture_is_enabled
 from pioreactor.camera import camera_focus_preview_path
+from pioreactor.camera import CAMERA_LIVE_STREAM_CONTENT_TYPE
+from pioreactor.camera import camera_live_stream_is_active
 from pioreactor.camera import CAMERA_STILL_CONTENT_TYPE
 from pioreactor.camera import camera_still_filename
 from pioreactor.camera import camera_still_image_path
@@ -49,9 +51,18 @@ from pioreactor.camera import camera_storage_name_is_safe
 from pioreactor.camera import CameraStillAlreadyExistsError
 from pioreactor.camera import delete_camera_still
 from pioreactor.camera import delete_camera_stills_for_experiment
+from pioreactor.camera import find_camera_live_stream_command
+from pioreactor.camera import get_camera_capture_backend
+from pioreactor.camera import get_camera_live_max_fps
+from pioreactor.camera import get_camera_live_max_seconds
+from pioreactor.camera import get_camera_live_max_viewers
+from pioreactor.camera import get_camera_live_resolution
+from pioreactor.camera import get_camera_live_stream_status
+from pioreactor.camera import iter_camera_live_stream
 from pioreactor.camera import list_camera_still_metadata
 from pioreactor.camera import load_camera_still_metadata
 from pioreactor.camera import load_latest_camera_still_metadata
+from pioreactor.camera import register_camera_live_viewer
 from pioreactor.camera import rename_camera_still
 from pioreactor.camera import set_camera_auto_capture_enabled
 from pioreactor.cli.pio import validate_git_ref
@@ -358,7 +369,116 @@ def capture_camera_still_for_experiment(experiment: str) -> DelayedResponseRetur
             remediation="Refresh the experiment page before taking another camera snapshot.",
         )
 
+    if camera_live_stream_is_active():
+        abort_with(
+            409,
+            "Camera is showing live video.",
+            cause="Live video holds the camera, so snapshots are not taken until it stops.",
+            remediation="Turn off live video, then take the snapshot.",
+        )
+
     return create_task_response(tasks.capture_camera_still_task(HOSTNAME, experiment))
+
+
+@unit_api_bp.route("/camera/live", methods=["GET"])
+def get_camera_live_status() -> ResponseReturnValue:
+    return attach_cache_control(jsonify(get_camera_live_stream_status()), max_age=0)
+
+
+@unit_api_bp.route("/camera/live.mjpg", methods=["GET"])
+def get_camera_live_stream() -> ResponseReturnValue:
+    # This GET turns the camera on, so another site must not be able to trigger it, for example
+    # with an <img> tag. Browsers label such requests; clients that send no label are let through.
+    if request.headers.get("Sec-Fetch-Site") == "cross-site":
+        abort_with(
+            403,
+            "Live camera video cannot be requested from another site.",
+            cause="The request was sent by a page on a different site.",
+            remediation="Open live video from the Pioreactor UI.",
+        )
+
+    if not whoami.am_I_leader():
+        abort_with(
+            409,
+            "Live camera video is only available on the leader.",
+            cause=f"`{HOSTNAME}` is not the leader. Relaying video from workers is not supported.",
+            remediation="Attach the camera to the leader to view live video.",
+        )
+
+    try:
+        backend = get_camera_capture_backend()
+        get_camera_live_max_fps()
+        get_camera_live_resolution()
+        get_camera_live_max_seconds()
+        max_viewers = get_camera_live_max_viewers()
+    except ValueError as error:
+        abort_with(
+            409,
+            "Live camera video is misconfigured.",
+            cause=str(error),
+            remediation="Correct the `[camera]` section of the configuration, then try again.",
+        )
+
+    if find_camera_live_stream_command(backend) is None:
+        abort_with(
+            404,
+            "No live camera video command is installed.",
+            cause=(
+                "Live video needs `rpicam-vid` for the rpicam backend, "
+                "or `v4l2-ctl` (from v4l-utils) for the v4l2 backend."
+            ),
+            remediation="Install the command for the configured `[camera] capture_backend`.",
+        )
+
+    # Detection runs in Huey, which has the camera device permissions that the web server lacks.
+    try:
+        detection_status = tasks.get_camera_live_stream_detection_status_task().get(blocking=True, timeout=10)
+    except (HueyException, TaskException):
+        abort_with(
+            500,
+            "Timed out detecting the camera.",
+            cause="Timed out waiting for the local camera detection task.",
+            remediation="Retry the request and check the Huey service.",
+        )
+
+    if detection_status == "configured_camera_not_detected":
+        abort_with(
+            404,
+            "No camera detected.",
+            cause="The configured camera was not detected on the leader.",
+            remediation="Check the camera connection and `[camera]` configuration.",
+        )
+
+    if detection_status != "detected":
+        abort_with(
+            503,
+            "Unable to detect the camera.",
+            cause="The leader could not tell whether the configured camera is attached.",
+            remediation="Check the camera connection and `[camera]` configuration, then try again.",
+        )
+
+    # Each viewer holds a web server worker for as long as it watches, so viewers are capped.
+    viewer_id = register_camera_live_viewer(max_viewers)
+    if viewer_id is None:
+        abort_with(
+            503,
+            "Too many live camera video viewers.",
+            cause=f"`[camera] live_max_viewers` allows {max_viewers} at a time.",
+            remediation="Close live video in another browser tab, then try again.",
+        )
+
+    def start_camera_live_stream() -> None:
+        tasks.camera_live_stream_task()
+
+    if not camera_live_stream_is_active():
+        start_camera_live_stream()
+
+    response = Response(
+        iter_camera_live_stream(viewer_id, on_stalled=start_camera_live_stream),
+        mimetype=CAMERA_LIVE_STREAM_CONTENT_TYPE,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @unit_api_bp.route("/camera/focus_sessions/<session_id>/preview.jpg", methods=["GET"])

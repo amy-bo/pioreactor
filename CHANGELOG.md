@@ -8,6 +8,7 @@
 
 #### Enhancements
 
+ - Added live video from a camera attached to the leader. A new toggle in the camera panel streams MJPEG from a Raspberry Pi camera (`rpicam-vid`) or an MJPEG-capable USB webcam (`v4l2-ctl`, from `v4l-utils`). The camera stops once nobody is watching, or after `live_max_minutes` (10 by default). Snapshots are not taken while live video is showing, and resume when it stops. Tune it with `live_max_fps`, `live_width`, `live_height`, `live_max_minutes` and `live_max_viewers` under `[camera]`.
  - Added `events/<family>_automation` for subscribers that need each new automation event. To read the current result when connecting, subscribe to the retained `<family>_automation/latest_event` setting.
  - Added a local MQTT bridge so workers can keep recording readings in their own database while disconnected from the leader and forward queued readings on reconnect. Set `local_bridge=true` under `[mqtt]` in the shared `config.ini` or an individual worker’s `unit_config.ini`, then reboot the affected workers. Each needs an existing local database.
  - New installs default to `target_rpm_during_od_reading=400`, so with OD dodging the stir bar slows to 400 RPM during OD readings instead of stopping.

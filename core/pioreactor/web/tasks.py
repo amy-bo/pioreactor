@@ -52,15 +52,19 @@ from pioreactor import whoami
 from pioreactor.calibrations.structured_session import CalibrationSession
 from pioreactor.calibrations.structured_session import finish_calibration_cleanup
 from pioreactor.camera import camera_auto_capture_is_enabled
+from pioreactor.camera import camera_live_stream_is_active
 from pioreactor.camera import CameraCaptureError
+from pioreactor.camera import CameraLiveVideoRunningError
 from pioreactor.camera import CameraStillMetadata
 from pioreactor.camera import CameraUnavailableError
 from pioreactor.camera import capture_camera_focus_preview
 from pioreactor.camera import capture_camera_still
 from pioreactor.camera import delete_camera_focus_preview
 from pioreactor.camera import get_camera_detection_status
+from pioreactor.camera import get_camera_live_stream_detection_status
 from pioreactor.camera import get_camera_status
 from pioreactor.camera import list_camera_still_metadata
+from pioreactor.camera import run_camera_live_stream
 from pioreactor.camera import start_camera_warmer
 from pioreactor.camera import stop_camera_warmer
 from pioreactor.cli.pio import is_staged_release_archive
@@ -194,6 +198,35 @@ def delete_camera_focus_preview_task(unit: str, session_id: str) -> dict[str, bo
     return {"deleted": deleted}
 
 
+@huey.task(priority=20)
+def get_camera_live_stream_detection_status_task() -> str:
+    return get_camera_live_stream_detection_status()
+
+
+@huey.task(priority=20)
+def camera_live_stream_task() -> dict[str, Any]:
+    # Runs until no browser is watching or the maximum duration passes; holds one Huey worker
+    # for that time. Viewers arriving together each enqueue this task, so it is not a Huey
+    # lock_task: the camera's own live lock lets every task after the first return at once.
+    try:
+        reason = run_camera_live_stream()
+    except (CameraUnavailableError, CameraCaptureError, ValueError) as error:
+        logger.debug(f"Live camera video failed on `{get_unit_name()}`: {error}")
+        return {"streamed": False, "reason": "failed", "error": str(error)}
+
+    if reason == "already_running":
+        return {"streamed": False, "reason": reason}
+
+    if reason == "max_duration":
+        logger.info(
+            f"Live camera video on `{get_unit_name()}` reached `[camera] live_max_minutes` and stopped. "
+            "Camera snapshots resume."
+        )
+    else:
+        logger.debug(f"Stopped live camera video on `{get_unit_name()}` ({reason}).")
+    return {"streamed": True, "reason": reason}
+
+
 def camera_snapshot_interval_minutes() -> int:
     interval_minutes = pioreactor_config.getint("camera", "snapshot_interval_minutes", fallback=1)
     if interval_minutes < 0:
@@ -235,12 +268,18 @@ def capture_camera_still_periodic_task() -> dict[str, Any]:
     if not camera_snapshot_is_due(unit, experiment, interval_minutes):
         return {"captured": False, "reason": "not_due"}
 
+    if camera_live_stream_is_active():
+        return {"captured": False, "reason": "live_stream"}
+
     try:
         metadata = capture_camera_still(
             unit,
             experiment=experiment,
             capture_reason="scheduled",
         )
+    except CameraLiveVideoRunningError:
+        # Live video started after the check above; the capture refuses under the camera lock.
+        return {"captured": False, "reason": "live_stream"}
     except CameraUnavailableError:
         return {"captured": False, "reason": "camera_unavailable"}
     except CameraCaptureError as error:

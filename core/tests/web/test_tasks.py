@@ -118,6 +118,83 @@ def test_periodic_camera_capture_skips_capture_before_snapshot_is_due(
     assert result == {"captured": False, "reason": "not_due"}
 
 
+@pytest.mark.parametrize("live_video_starts", ["before the check", "after the check"])
+def test_periodic_camera_capture_skips_while_live_video_runs(
+    monkeypatch: pytest.MonkeyPatch, live_video_starts: str
+) -> None:
+    def capture(unit: str, *, experiment: str | None, capture_reason: str) -> CameraStillMetadata:
+        if live_video_starts == "before the check":
+            pytest.fail("a snapshot must not be attempted during live video")
+        raise tasks.CameraLiveVideoRunningError()
+
+    _clear_lock("camera-lock")
+    monkeypatch.setattr(tasks, "camera_snapshot_interval_minutes", lambda: 1)
+    monkeypatch.setattr(tasks, "camera_auto_capture_is_enabled", lambda: True)
+    monkeypatch.setattr(tasks, "get_unit_name", lambda: "unit-a")
+    monkeypatch.setattr(tasks.whoami, "is_active", lambda unit: True)
+    monkeypatch.setattr(tasks.whoami, "get_assigned_experiment_name", lambda unit: "experiment-a")
+    monkeypatch.setattr(tasks, "get_camera_detection_status", lambda: "detected")
+    monkeypatch.setattr(tasks, "camera_snapshot_is_due", lambda unit, experiment, interval: True)
+    monkeypatch.setattr(
+        tasks, "camera_live_stream_is_active", lambda: live_video_starts == "before the check"
+    )
+    monkeypatch.setattr(tasks, "capture_camera_still", capture)
+
+    result = tasks.capture_camera_still_periodic_task.call_local()
+
+    assert result == {"captured": False, "reason": "live_stream"}
+
+
+def test_camera_focus_preview_task_fails_fast_while_live_video_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(unit: str, session_id: str) -> tuple[Path, int | None]:
+        raise tasks.CameraLiveVideoRunningError()
+
+    _clear_lock("camera-lock")
+    monkeypatch.setattr(tasks, "capture_camera_focus_preview", refuse)
+
+    with pytest.raises(tasks.CameraCaptureError, match="Live video is running"):
+        tasks.capture_camera_focus_preview_task.call_local("unit-a", "session-a")
+
+
+@pytest.mark.parametrize(
+    ("end_reason", "expected"),
+    [
+        ("no_viewers", {"streamed": True, "reason": "no_viewers"}),
+        ("max_duration", {"streamed": True, "reason": "max_duration"}),
+        ("already_running", {"streamed": False, "reason": "already_running"}),
+    ],
+)
+def test_camera_live_stream_task_reports_how_live_video_ended(
+    monkeypatch: pytest.MonkeyPatch, end_reason: str, expected: dict[str, object]
+) -> None:
+    messages: list[str] = []
+    monkeypatch.setattr(tasks, "run_camera_live_stream", lambda: end_reason)
+    monkeypatch.setattr(tasks, "get_unit_name", lambda: "unit-a")
+    monkeypatch.setattr(tasks.logger, "info", messages.append)
+
+    assert tasks.camera_live_stream_task.call_local() == expected
+    # Reaching the time limit is the only ending worth telling the user about.
+    assert len(messages) == (1 if end_reason == "max_duration" else 0)
+
+
+def test_camera_live_stream_task_reports_a_camera_failure_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail() -> str:
+        raise tasks.CameraCaptureError("The camera at /dev/video0 does not offer MJPEG video.")
+
+    monkeypatch.setattr(tasks, "run_camera_live_stream", fail)
+    monkeypatch.setattr(tasks, "get_unit_name", lambda: "unit-a")
+
+    assert tasks.camera_live_stream_task.call_local() == {
+        "streamed": False,
+        "reason": "failed",
+        "error": "The camera at /dev/video0 does not offer MJPEG video.",
+    }
+
+
 def test_periodic_camera_capture_noops_when_auto_capture_is_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

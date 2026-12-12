@@ -24,6 +24,8 @@ import ImageNotSupportedOutlinedIcon from "@mui/icons-material/ImageNotSupported
 import LocalSeeIcon from "@mui/icons-material/CameraAltOutlined";
 import PhotoLibraryOutlinedIcon from "@mui/icons-material/PhotoLibraryOutlined";
 import ScheduleIcon from "@mui/icons-material/Schedule";
+import VideocamOffOutlinedIcon from "@mui/icons-material/VideocamOffOutlined";
+import VideocamOutlinedIcon from "@mui/icons-material/VideocamOutlined";
 
 import PioreactorIcon from "./PioreactorIcon";
 import UnderlineSpan from "./UnderlineSpan";
@@ -38,6 +40,29 @@ function workerCameraPath(unit, suffix, experiment) {
 
 function workerCameraSettingsPath(unit) {
   return `/api/workers/${encodeURIComponent(unit)}/camera/settings`;
+}
+
+// Live video is served by the leader's own camera only, so it is not proxied per worker.
+const LIVE_VIDEO_PATH = "/unit_api/camera/live.mjpg";
+const LIVE_STATUS_PATH = "/unit_api/camera/live";
+const LIVE_STATUS_POLL_MS = 2000;
+// Long enough for the camera to start, and for a snapshot that is underway to finish first.
+const LIVE_STALLED_MS = 15000;
+
+async function fetchLiveStatus() {
+  try {
+    const response = await fetch(LIVE_STATUS_PATH, { cache: "no-store" });
+    return response.ok ? await response.json() : null;
+  } catch {
+    // An unreachable leader is treated like one with nothing to report.
+    return null;
+  }
+}
+
+// The leader reports how long ago live video ended, so the two clocks need not agree.
+function liveEndedSince(liveStatus, startedAt) {
+  const secondsSinceEnded = liveStatus?.seconds_since_ended;
+  return typeof secondsSinceEnded === "number" && secondsSinceEnded <= (Date.now() - startedAt) / 1000;
 }
 
 function experimentStillUrl(unit, experiment, imageId) {
@@ -87,8 +112,33 @@ function CameraEmptyState({
   );
 }
 
-function CameraMedia({ unit, status, imageUrl, onOpenViewer, onMissingImage }) {
+function LiveVideo({ unit, src, onError }) {
+  const imageRef = React.useRef(null);
+
+  React.useEffect(() => {
+    const image = imageRef.current;
+    // Some browsers keep an MJPEG request open after its <img> unmounts unless the source is cleared.
+    return () => image?.removeAttribute("src");
+  }, [src]);
+
+  return (
+    <Box
+      component="img"
+      ref={imageRef}
+      alt={`Live camera video for ${unit}`}
+      src={src}
+      onError={onError}
+      sx={{ display: "block", width: "100%", aspectRatio: "4 / 3", objectFit: "contain" }}
+    />
+  );
+}
+
+function CameraMedia({ unit, status, imageUrl, liveUrl, onOpenViewer, onMissingImage, onLiveError }) {
   const latestStill = status?.latest_still;
+
+  if (liveUrl) {
+    return <LiveVideo unit={unit} src={liveUrl} onError={onLiveError} />;
+  }
 
   if (!latestStill) {
     if (status?.detection_status === "configured_camera_not_detected") {
@@ -170,6 +220,92 @@ export default function CameraPanel({
   const [autoCaptureUpdatePending, setAutoCaptureUpdatePending] = React.useState(false);
   const [autoCaptureOverride, setAutoCaptureOverride] = React.useState(null);
   const autoCaptureUpdatePendingRef = React.useRef(false);
+  // A fresh URL per start opens a new connection; clearing it closes the stream, and the
+  // leader stops the camera once no viewer remains.
+  const [liveUrl, setLiveUrl] = React.useState(null);
+  const [liveNote, setLiveNote] = React.useState(null);
+  const liveStartedAtRef = React.useRef(0);
+  const liveAvailable = Boolean(status?.live_available);
+
+  React.useEffect(() => {
+    setLiveUrl(null);
+    setLiveNote(null);
+  }, [unit, liveAvailable]);
+
+  // An <img> gives no sign that an MJPEG stream has ended or frozen, so ask the leader. This
+  // returns the panel to snapshots when live video reaches its time limit, fails, or stalls.
+  React.useEffect(() => {
+    if (!liveUrl) {
+      return undefined;
+    }
+
+    const startedAt = Date.now();
+    liveStartedAtRef.current = startedAt;
+    let lastFrameAt = startedAt;
+    let cancelled = false;
+
+    const checkLiveVideo = async () => {
+      const liveStatus = await fetchLiveStatus();
+      if (cancelled) {
+        return;
+      }
+
+      if (liveEndedSince(liveStatus, startedAt)) {
+        setLiveUrl(null);
+        if (liveStatus.ended_reason === "max_duration") {
+          setLiveNote("Live video reached its time limit and stopped. Snapshots have resumed.");
+        } else {
+          setActionError(`Live video stopped: ${liveStatus.ended_reason}`);
+        }
+        return;
+      }
+
+      const secondsSinceLastFrame = liveStatus?.seconds_since_last_frame;
+      if (typeof secondsSinceLastFrame === "number" && secondsSinceLastFrame * 1000 < LIVE_STALLED_MS) {
+        lastFrameAt = Date.now();
+      } else if (Date.now() - lastFrameAt >= LIVE_STALLED_MS) {
+        setLiveUrl(null);
+        setActionError("Live video stopped sending frames. Check the leader's camera and try again.");
+      }
+    };
+
+    const interval = setInterval(checkLiveVideo, LIVE_STATUS_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [liveUrl]);
+
+  React.useEffect(() => {
+    if (!liveUrl) {
+      return undefined;
+    }
+
+    const stopWhenHidden = () => {
+      if (document.hidden) {
+        setLiveUrl(null);
+      }
+    };
+    document.addEventListener("visibilitychange", stopWhenHidden);
+    return () => document.removeEventListener("visibilitychange", stopWhenHidden);
+  }, [liveUrl]);
+
+  const handleLiveToggle = React.useCallback(() => {
+    setActionError(null);
+    setLiveNote(null);
+    setLiveUrl((previous) => (previous ? null : `${LIVE_VIDEO_PATH}?t=${Date.now()}`));
+  }, []);
+
+  const handleLiveError = React.useCallback(async () => {
+    const startedAt = liveStartedAtRef.current;
+    setLiveUrl(null);
+    setActionError("Live video could not be started. Check the leader's camera and try again.");
+    // The camera's own explanation, such as a webcam without MJPEG, is more use when there is one.
+    const liveStatus = await fetchLiveStatus();
+    if (liveEndedSince(liveStatus, startedAt) && liveStatus.ended_reason !== "max_duration") {
+      setActionError((previous) => previous && `Live video stopped: ${liveStatus.ended_reason}`);
+    }
+  }, []);
 
   const setStatus = React.useCallback((nextStatus) => {
     if (ownsStatus) {
@@ -259,6 +395,9 @@ export default function CameraPanel({
                 <Typography variant="h6" noWrap>
                   <Box sx={{ fontWeight: "fontWeightRegular" }}>{unit}'s Camera</Box>
                 </Typography>
+                {liveUrl && (
+                  <Chip size="small" color="error" icon={<VideocamOutlinedIcon />} label="Live" />
+                )}
                 {status?.detection_status === "configured_camera_not_detected" && (
                   <Chip
                     size="small"
@@ -297,8 +436,10 @@ export default function CameraPanel({
                   unit={unit}
                   status={status}
                   imageUrl={openMediaUrl}
+                  liveUrl={liveUrl}
                   onOpenViewer={() => setViewerOpen(true)}
                   onMissingImage={handleMissingImage}
+                  onLiveError={handleLiveError}
                 />
               )}
             </Box>
@@ -306,6 +447,7 @@ export default function CameraPanel({
             {(statusError || actionError) && (
               <Alert severity="error">{statusError || actionError}</Alert>
             )}
+            {liveNote && <Alert severity="info">{liveNote}</Alert>}
 
             <Stack
               direction="row"
@@ -337,6 +479,18 @@ export default function CameraPanel({
                 </Box>
               </Box>
               <Stack direction="row" spacing={0.5} sx={{ flex: "0 0 auto", ml: "auto" }}>
+                {liveAvailable && (
+                  <Tooltip title={liveUrl ? "Stop live video" : "Show live video"}>
+                    <IconButton
+                      onClick={handleLiveToggle}
+                      aria-label={liveUrl ? "Stop live video" : "Show live video"}
+                      aria-pressed={Boolean(liveUrl)}
+                      sx={{ minHeight: 44, minWidth: 44 }}
+                    >
+                      {liveUrl ? <VideocamOffOutlinedIcon /> : <VideocamOutlinedIcon />}
+                    </IconButton>
+                  </Tooltip>
+                )}
                 <Tooltip title="View snapshot history">
                   <IconButton
                     component={Link}

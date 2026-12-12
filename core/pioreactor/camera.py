@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import os
 import re
+import select
 import shutil
 import signal
 import sqlite3
@@ -16,7 +17,9 @@ from datetime import UTC
 from pathlib import Path
 from time import monotonic
 from time import sleep
+from time import time
 from typing import Annotated
+from typing import Callable
 from typing import cast
 from typing import Iterator
 from typing import Literal
@@ -29,6 +32,7 @@ from msgspec.json import decode as json_decode
 from msgspec.json import encode as json_encode
 from msgspec.structs import replace
 from pioreactor import types as pt
+from pioreactor import whoami
 from pioreactor.actions.led_intensity import is_led_channel_locked
 from pioreactor.actions.led_intensity import led_intensity
 from pioreactor.config import config
@@ -81,6 +85,13 @@ class CameraUnavailableError(RuntimeError):
 
 class CameraCaptureError(RuntimeError):
     pass
+
+
+class CameraLiveVideoRunningError(CameraCaptureError):
+    """Raised instead of waiting when live video holds the camera."""
+
+    def __init__(self) -> None:
+        super().__init__("Live video is running, so the camera is busy. Stop live video and try again.")
 
 
 class CameraStillAlreadyExistsError(ValueError):
@@ -244,6 +255,9 @@ def start_camera_warmer() -> bool:
         return False
 
     with camera_capture_lock():
+        if camera_live_stream_is_active():
+            return False
+
         if camera_warmer_pid() is not None:
             return True
 
@@ -595,6 +609,7 @@ def get_camera_status(
         "mock": dev_stills_available and capture_command is None,
         "latest_still": to_builtins(latest_metadata) if latest_metadata is not None else None,
         "auto_capture_enabled": camera_auto_capture_is_enabled(),
+        "live_available": detection_status == "detected" and camera_live_stream_is_available(),
     }
 
 
@@ -665,6 +680,9 @@ def camera_captured_image(
 
         try:
             with camera_capture_lock(dot_pioreactor):
+                # Live video takes its lock before this one, so this check cannot miss a starting stream.
+                if camera_live_stream_is_active(dot_pioreactor):
+                    raise CameraLiveVideoRunningError()
                 if capture_profile is not None and camera_warmer_pid() is not None:
                     raise CameraCaptureError(
                         "Cannot override the capture config while the camera warmer is running. "
@@ -1221,3 +1239,545 @@ def apply_camera_still_retention(
 
         with local_persistent_storage(CAMERA_STILLS_CACHE_NAME) as storage:
             storage.pop(still.image_id, None)
+
+
+# Live video is a leader-only viewing aid: frames are shown in the UI and never stored as stills.
+# One Huey task owns the camera process and writes the newest JPEG frame to the runtime directory;
+# every web client reads that file, so several viewers share one camera process. Each viewer touches
+# its own heartbeat file, and the task stops the camera once no viewer has done so for a few seconds,
+# or once the maximum duration has passed. The task holds the live lock for the whole stream, so
+# stills see that the camera is busy and fail at once instead of waiting.
+RPICAM_LIVE_STREAM_COMMANDS = ("rpicam-vid", "libcamera-vid")
+V4L2_LIVE_STREAM_COMMAND = "v4l2-ctl"
+CAMERA_LIVE_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace; boundary=frame"
+CAMERA_LIVE_STREAM_IDLE_SECONDS = 5.0
+CAMERA_LIVE_STREAM_READ_SECONDS = 0.5
+CAMERA_LIVE_STREAM_MAX_FRAME_BYTES = 8 * 1024 * 1024
+CAMERA_LIVE_STREAM_MAX_STDERR_BYTES = 4 * 1024
+CAMERA_LIVE_VIEWER_HEARTBEAT_PREFIX = "camera-live.viewer-"
+CAMERA_LIVE_LOCK_ATTEMPTS = 3
+JPEG_START_OF_IMAGE = b"\xff\xd8"
+JPEG_END_OF_IMAGE = b"\xff\xd9"
+
+CameraLiveStreamEndReason = Literal["no_viewers", "max_duration", "camera_exited", "already_running"]
+
+
+def get_camera_live_max_fps() -> float:
+    max_fps = config.getfloat("camera", "live_max_fps", fallback=5.0)
+    # Viewers renew their heartbeat once per frame, so a slower rate would look like no viewer.
+    if not 1.0 <= max_fps <= 30.0:
+        raise ValueError("camera.live_max_fps must be at least 1 and at most 30")
+
+    return max_fps
+
+
+def get_camera_live_resolution() -> tuple[int, int]:
+    width = config.getint("camera", "live_width", fallback=640)
+    height = config.getint("camera", "live_height", fallback=480)
+    if not (0 < width <= 1920 and 0 < height <= 1080):
+        raise ValueError("camera.live_width and camera.live_height must be at most 1920x1080")
+
+    return width, height
+
+
+def get_camera_live_max_seconds() -> float:
+    max_minutes = config.getfloat("camera", "live_max_minutes", fallback=10.0)
+    if not 0.0 < max_minutes <= 240.0:
+        raise ValueError("camera.live_max_minutes must be greater than 0 and at most 240")
+
+    return max_minutes * 60.0
+
+
+def get_camera_live_max_viewers() -> int:
+    max_viewers = config.getint("camera", "live_max_viewers", fallback=2)
+    if not 1 <= max_viewers <= 8:
+        raise ValueError("camera.live_max_viewers must be at least 1 and at most 8")
+
+    return max_viewers
+
+
+def camera_live_runtime_paths() -> tuple[Path, Path, Path]:
+    """Return the newest-frame, camera-process pid, and end-reason paths."""
+    return (
+        CAMERA_WARMER_RUNTIME_DIR / "camera-live.jpg",
+        CAMERA_WARMER_RUNTIME_DIR / "camera-live.pid",
+        CAMERA_WARMER_RUNTIME_DIR / "camera-live.ended",
+    )
+
+
+def find_camera_live_stream_command(backend: Literal["rpicam", "v4l2"]) -> str | None:
+    if backend == "v4l2":
+        return shutil.which(V4L2_LIVE_STREAM_COMMAND)
+
+    for command in RPICAM_LIVE_STREAM_COMMANDS:
+        if resolved := shutil.which(command):
+            return resolved
+
+    return None
+
+
+def get_camera_live_stream_arguments(command: str, backend: Literal["rpicam", "v4l2"]) -> list[str]:
+    width, height = get_camera_live_resolution()
+    max_fps = get_camera_live_max_fps()
+
+    if backend == "v4l2":
+        # Most USB (UVC) webcams encode MJPEG in hardware, so frames pass through without decoding.
+        return [
+            command,
+            "--device",
+            get_camera_device_path().as_posix(),
+            f"--set-fmt-video=width={width},height={height},pixelformat=MJPG",
+            f"--set-parm={max_fps:g}",
+            "--silent",
+            "--stream-mmap",
+            "--stream-to=-",
+        ]
+
+    return [
+        command,
+        "--camera",
+        str(get_camera_index()),
+        "--nopreview",
+        "--verbose",
+        "0",
+        "--timeout",
+        "0",
+        "--codec",
+        "mjpeg",
+        "--width",
+        str(width),
+        "--height",
+        str(height),
+        "--framerate",
+        f"{max_fps:g}",
+        "--output",
+        "-",
+    ]
+
+
+def ensure_v4l2_camera_streams_mjpeg(command: str, device_path: Path, timeout: float = 5.0) -> None:
+    """Raise when the webcam does not accept MJPEG, as live video passes its frames on undecoded."""
+    width, height = get_camera_live_resolution()
+    try:
+        result = subprocess.run(
+            [
+                command,
+                "--device",
+                device_path.as_posix(),
+                f"--set-fmt-video=width={width},height={height},pixelformat=MJPG",
+                "--get-fmt-video",
+            ],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CameraCaptureError(f"Unable to read the video format of {device_path}: {error}") from error
+
+    output = (result.stdout + result.stderr).decode("utf-8", errors="replace")
+    pixel_format = re.search(r"Pixel Format\s*:\s*'([^']*)'", output)
+    if pixel_format is None:
+        raise CameraCaptureError(f"Unable to read the video format of {device_path}: {output.strip()}")
+    if pixel_format.group(1) != "MJPG":
+        raise CameraCaptureError(
+            f"The camera at {device_path} does not offer MJPEG video (it offered "
+            f"{pixel_format.group(1)}). Live video needs an MJPEG-capable USB webcam."
+        )
+
+
+def camera_live_stream_is_available() -> bool:
+    """Whether this unit may serve live video: it is the leader, and a stream command exists."""
+    if not whoami.am_I_leader():
+        return False
+
+    return find_camera_live_stream_command(get_camera_capture_backend()) is not None
+
+
+def get_camera_live_stream_detection_status() -> CameraDetectionStatus:
+    backend = get_camera_capture_backend()
+    command = find_camera_live_stream_command(backend)
+    if command is None:
+        return "unknown"
+
+    if backend == "v4l2":
+        return get_v4l2_camera_detection_status(get_camera_device_path())
+
+    # Stills and video list the same cameras; prefer the stills command to share its cached result.
+    return get_cached_rpicam_camera_detection_status(
+        find_camera_capture_command(backend) or command, get_camera_index()
+    )
+
+
+def camera_live_lock_path(dot_pioreactor: Path | None = None) -> Path:
+    return camera_stills_root_path(dot_pioreactor) / ".live.lock"
+
+
+@contextmanager
+def camera_live_lock(dot_pioreactor: Path | None = None) -> Iterator[bool]:
+    """Take the live video lock without waiting. Yields False when live video already holds it."""
+    lock_path = camera_live_lock_path(dot_pioreactor)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with lock_path.open("a", encoding="utf-8") as lock_file:
+        acquired = False
+        # camera_live_stream_is_active holds the lock for an instant, so try more than once.
+        for attempt in range(CAMERA_LIVE_LOCK_ATTEMPTS):
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if attempt < CAMERA_LIVE_LOCK_ATTEMPTS - 1:
+                    sleep(CAMERA_WARMER_POLL_SECONDS)
+                continue
+            acquired = True
+            break
+
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def camera_live_stream_is_active(dot_pioreactor: Path | None = None) -> bool:
+    """Whether live video holds the camera.
+
+    This reads the live lock, which the kernel releases even if the live video task is killed.
+    """
+    try:
+        lock_fd = os.open(camera_live_lock_path(dot_pioreactor), os.O_RDONLY)
+    except OSError:
+        return False
+
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(lock_fd)
+
+    return False
+
+
+def camera_live_stream_pid() -> int | None:
+    _, pid_path, _ = camera_live_runtime_paths()
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+    try:
+        command_line = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return None
+
+    stream_command_names = RPICAM_LIVE_STREAM_COMMANDS + (V4L2_LIVE_STREAM_COMMAND,)
+    if not any(name.encode() in command_line for name in stream_command_names):
+        return None
+
+    return pid
+
+
+def camera_live_viewer_heartbeat_path(viewer_id: str) -> Path:
+    return CAMERA_WARMER_RUNTIME_DIR / f"{CAMERA_LIVE_VIEWER_HEARTBEAT_PREFIX}{viewer_id}"
+
+
+def touch_camera_live_viewer_heartbeat(viewer_id: str) -> None:
+    camera_live_viewer_heartbeat_path(viewer_id).touch()
+
+
+def remove_camera_live_viewer_heartbeat(viewer_id: str) -> None:
+    camera_live_viewer_heartbeat_path(viewer_id).unlink(missing_ok=True)
+
+
+def count_camera_live_viewers(now: float | None = None) -> int:
+    now = now if now is not None else time()
+    viewers = 0
+    for heartbeat_path in CAMERA_WARMER_RUNTIME_DIR.glob(f"{CAMERA_LIVE_VIEWER_HEARTBEAT_PREFIX}*"):
+        try:
+            if now - heartbeat_path.stat().st_mtime <= CAMERA_LIVE_STREAM_IDLE_SECONDS:
+                viewers += 1
+            else:
+                # A viewer that went away without closing its stream.
+                heartbeat_path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+    return viewers
+
+
+def camera_live_viewer_is_present(now: float | None = None) -> bool:
+    return count_camera_live_viewers(now) > 0
+
+
+def register_camera_live_viewer(max_viewers: int) -> str | None:
+    """Return a new viewer's id, or None when ``max_viewers`` are already watching."""
+    viewer_id = uuid.uuid4().hex
+    touch_camera_live_viewer_heartbeat(viewer_id)
+    if count_camera_live_viewers() > max_viewers:
+        remove_camera_live_viewer_heartbeat(viewer_id)
+        return None
+
+    return viewer_id
+
+
+def write_camera_live_runtime_file(path: Path, content: bytes) -> None:
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    temporary_path.write_bytes(content)
+    temporary_path.chmod(0o664)  # Huey writes; www-data serves.
+    temporary_path.replace(path)
+
+
+def write_camera_live_frame(frame: bytes) -> None:
+    write_camera_live_runtime_file(camera_live_runtime_paths()[0], frame)
+
+
+def write_camera_live_stream_end_reason(reason: str) -> None:
+    """Tell current viewers why live video ended, so they stop instead of restarting it."""
+    write_camera_live_runtime_file(camera_live_runtime_paths()[2], reason.encode("utf-8"))
+
+
+def camera_live_stream_ended_since(started_at: float) -> bool:
+    try:
+        return camera_live_runtime_paths()[2].stat().st_mtime >= started_at
+    except OSError:
+        return False
+
+
+def get_camera_live_stream_status(
+    dot_pioreactor: Path | None = None, now: float | None = None
+) -> dict[str, object]:
+    """Describe live video for the UI, which uses it to notice a stream that stopped or stalled."""
+    frame_path, _, ended_path = camera_live_runtime_paths()
+    now = now if now is not None else time()
+    seconds_since_last_frame: float | None = None
+    seconds_since_ended: float | None = None
+    ended_reason: str | None = None
+    try:
+        seconds_since_last_frame = max(now - frame_path.stat().st_mtime, 0.0)
+    except OSError:
+        pass
+    try:
+        seconds_since_ended = max(now - ended_path.stat().st_mtime, 0.0)
+        ended_reason = ended_path.read_text(encoding="utf-8")
+    except OSError:
+        pass
+
+    return {
+        "running": camera_live_stream_is_active(dot_pioreactor),
+        "seconds_since_last_frame": seconds_since_last_frame,
+        "seconds_since_ended": seconds_since_ended,
+        "ended_reason": ended_reason,
+    }
+
+
+def pop_complete_jpeg_frames(buffer: bytearray) -> list[bytes]:
+    """Remove and return each complete JPEG frame in an MJPEG byte stream buffer."""
+    frames: list[bytes] = []
+    while True:
+        start = buffer.find(JPEG_START_OF_IMAGE)
+        if start == -1:
+            # Keep a trailing 0xFF in case it begins a start marker split across reads.
+            del buffer[: max(len(buffer) - 1, 0)]
+            return frames
+
+        end = buffer.find(JPEG_END_OF_IMAGE, start + len(JPEG_START_OF_IMAGE))
+        if end == -1:
+            del buffer[:start]
+            return frames
+
+        end += len(JPEG_END_OF_IMAGE)
+        frames.append(bytes(buffer[start:end]))
+        del buffer[:end]
+
+
+def run_camera_live_stream(dot_pioreactor: Path | None = None) -> CameraLiveStreamEndReason:
+    """Run the live camera process until no viewer remains or the maximum duration has passed.
+
+    Returns at once with "already_running" when another task is streaming. Otherwise the live lock
+    is held for the whole stream. The stills lock is only taken to let a capture that is underway
+    finish first; after that, stills fail fast for as long as the live lock is held.
+    """
+    if not camera_live_stream_is_available():
+        raise CameraUnavailableError("Live camera video is only available on the leader, with a camera.")
+
+    backend = get_camera_capture_backend()
+    command = find_camera_live_stream_command(backend)
+    assert command is not None
+    arguments = get_camera_live_stream_arguments(command, backend)
+    frame_path, pid_path, _ = camera_live_runtime_paths()
+    minimum_seconds_between_frames = 1.0 / get_camera_live_max_fps()
+    max_seconds = get_camera_live_max_seconds()
+    keep_camera_active = camera_should_be_kept_active()
+    end_reason: CameraLiveStreamEndReason = "camera_exited"
+
+    CAMERA_WARMER_RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        with camera_live_lock(dot_pioreactor) as acquired:
+            if not acquired:
+                return "already_running"
+
+            try:
+                with camera_capture_lock(dot_pioreactor):
+                    pass
+                if keep_camera_active:
+                    stop_camera_warmer()
+
+                # Leftovers of a live video task that was killed before it could clean up.
+                if (stale_pid := camera_live_stream_pid()) is not None:
+                    try:
+                        os.kill(stale_pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                frame_path.unlink(missing_ok=True)
+
+                if backend == "v4l2":
+                    ensure_v4l2_camera_streams_mjpeg(command, get_camera_device_path())
+
+                try:
+                    process = subprocess.Popen(
+                        arguments,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                except OSError as error:
+                    raise CameraCaptureError(f"Unable to start {Path(command).name}: {error}") from error
+
+                assert process.stdout is not None and process.stderr is not None
+                pid_path.write_text(str(process.pid), encoding="utf-8")
+                buffer = bytearray()
+                stderr_tail = b""
+                streams = [process.stdout, process.stderr]
+                started_at = monotonic()
+                last_frame_written_at = 0.0
+                try:
+                    while True:
+                        if not camera_live_viewer_is_present():
+                            end_reason = "no_viewers"
+                            break
+                        if monotonic() - started_at >= max_seconds:
+                            end_reason = "max_duration"
+                            break
+
+                        readable, _, _ = select.select(streams, [], [], CAMERA_LIVE_STREAM_READ_SECONDS)
+                        if not readable:
+                            if process.poll() is not None:
+                                break
+                            continue
+
+                        if process.stderr in readable:
+                            chunk = os.read(process.stderr.fileno(), 64 * 1024)
+                            if chunk:
+                                stderr_tail = (stderr_tail + chunk)[-CAMERA_LIVE_STREAM_MAX_STDERR_BYTES:]
+                            else:
+                                streams.remove(process.stderr)
+
+                        if process.stdout in readable:
+                            chunk = os.read(process.stdout.fileno(), 64 * 1024)
+                            if not chunk:
+                                break
+
+                            buffer.extend(chunk)
+                            frames = pop_complete_jpeg_frames(buffer)
+                            if len(buffer) > CAMERA_LIVE_STREAM_MAX_FRAME_BYTES:
+                                raise CameraCaptureError(f"{Path(command).name} is not sending JPEG frames.")
+                            # Drop frames above the cap; only the newest frame matters to viewers.
+                            if (
+                                frames
+                                and monotonic() - last_frame_written_at >= minimum_seconds_between_frames
+                            ):
+                                write_camera_live_frame(frames[-1])
+                                last_frame_written_at = monotonic()
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                        try:
+                            process.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait()
+                    # The camera process has exited, so anything left of its last words is ready to read.
+                    while process.stderr in streams and select.select([process.stderr], [], [], 0)[0]:
+                        chunk = os.read(process.stderr.fileno(), 64 * 1024)
+                        if not chunk:
+                            break
+                        stderr_tail = (stderr_tail + chunk)[-CAMERA_LIVE_STREAM_MAX_STDERR_BYTES:]
+                    process.stdout.close()
+                    process.stderr.close()
+                    pid_path.unlink(missing_ok=True)
+
+                if process.returncode not in (0, -signal.SIGTERM, -signal.SIGKILL):
+                    message = stderr_tail.decode("utf-8", errors="replace").strip()
+                    raise CameraCaptureError(
+                        message or f"{Path(command).name} exited with code {process.returncode}"
+                    )
+                if end_reason == "max_duration":
+                    write_camera_live_stream_end_reason(end_reason)
+            except CameraCaptureError as error:
+                write_camera_live_stream_end_reason(str(error))
+                raise
+            finally:
+                frame_path.unlink(missing_ok=True)
+    finally:
+        # The warmer does not start while live video holds the camera, so this follows the lock's release.
+        if keep_camera_active:
+            start_camera_warmer()
+
+    return end_reason
+
+
+def iter_camera_live_stream(
+    viewer_id: str,
+    *,
+    on_stalled: Callable[[], None] | None = None,
+    stalled_timeout: float = 20.0,
+    dot_pioreactor: Path | None = None,
+) -> Iterator[bytes]:
+    """Yield multipart MJPEG parts for one viewer until the camera stops producing frames.
+
+    Each iteration renews this viewer's heartbeat. ``on_stalled`` is called whenever live video is
+    not running (at most once per idle period), so a viewer that arrives as the previous stream
+    winds down restarts it. The stream ends once live video reports why it ended, such as reaching
+    its maximum duration, so the viewer does not restart it.
+    """
+    frame_path, _, _ = camera_live_runtime_paths()
+    seconds_between_frames = 1.0 / get_camera_live_max_fps()
+    max_seconds = get_camera_live_max_seconds()
+    last_frame_mtime_ns: int | None = None
+    started_at = time()
+    started_monotonic = last_frame_at = last_restart_at = monotonic()
+
+    try:
+        while True:
+            if camera_live_stream_ended_since(started_at) or monotonic() - started_monotonic >= max_seconds:
+                return
+
+            touch_camera_live_viewer_heartbeat(viewer_id)
+            frame_mtime_ns: int | None = None
+            frame = b""
+            try:
+                frame_mtime_ns = frame_path.stat().st_mtime_ns
+                if frame_mtime_ns != last_frame_mtime_ns:
+                    frame = frame_path.read_bytes()
+            except FileNotFoundError:
+                pass
+
+            if frame:
+                last_frame_mtime_ns = frame_mtime_ns
+                last_frame_at = monotonic()
+                yield (
+                    b"--frame\r\nContent-Type: " + CAMERA_STILL_CONTENT_TYPE.encode() + b"\r\n"
+                    b"Content-Length: " + str(len(frame)).encode() + b"\r\n\r\n" + frame + b"\r\n"
+                )
+            elif monotonic() - last_frame_at > stalled_timeout:
+                return
+            elif (
+                on_stalled is not None
+                and monotonic() - last_restart_at > CAMERA_LIVE_STREAM_IDLE_SECONDS
+                and not camera_live_stream_is_active(dot_pioreactor)
+            ):
+                on_stalled()
+                last_restart_at = monotonic()
+
+            sleep(seconds_between_frames)
+    finally:
+        remove_camera_live_viewer_heartbeat(viewer_id)
